@@ -11,6 +11,14 @@
   const prefix = byId("prefix");
   const xlsxButton = byId("export-xlsx");
   const zipButton = byId("export-zip");
+  const printButton = byId("export-pdf");
+  const printLayout = byId("print-layout");
+  const historyInput = byId("history-input");
+  const complianceInputs = {
+    buyerNameKeyword: byId("buyer-name-keyword"), buyerTaxId: byId("buyer-tax-id"),
+    startDate: byId("start-date"), endDate: byId("end-date"),
+  };
+  const complianceKey = "invpro_compliance_v1";
   const body = byId("records");
   const licenseDialog = byId("license-dialog");
   const editDialog = byId("edit-dialog");
@@ -20,6 +28,8 @@
   let activated = false;
   let editing = null;
   let lastId = 0;
+  let historyNumbers = new Set();
+  let historyLoading = false;
 
   try {
     activated = license.validate(localStorage.getItem(license.key));
@@ -29,7 +39,7 @@
 
   const ready = Boolean(
     globalThis.pdfjsLib && globalThis.pdfjsWorker && globalThis.InvoicePdfAssets &&
-    globalThis.XLSX && globalThis.JSZip
+    globalThis.XLSX && globalThis.JSZip && globalThis.PDFLib
   );
 
   function notify(message = "", error = false) {
@@ -40,7 +50,7 @@
   }
 
   function isBusy() {
-    return state === "PARSING" || state === "EXPORTING";
+    return state === "PARSING" || state === "EXPORTING" || historyLoading;
   }
 
   function setState(value) {
@@ -51,6 +61,11 @@
     byId("results").hidden = records.length === 0;
     template.disabled = isBusy();
     prefix.disabled = isBusy();
+    printLayout.disabled = isBusy();
+    historyInput.disabled = byId("import-history").disabled = !ready || isBusy();
+    byId("clear-history").disabled = isBusy();
+    byId("clear-compliance").disabled = isBusy();
+    Object.values(complianceInputs).forEach(field => { field.disabled = isBusy(); });
     byId("unlock").disabled = isBusy();
     byId("available-tags").querySelectorAll("button").forEach(button => { button.disabled = isBusy(); });
     byId("chosen-tags").querySelectorAll("button").forEach(button => { button.disabled = isBusy(); });
@@ -85,10 +100,11 @@
     all.indeterminate = selected.length > 0 && selected.length < selectableCount;
     all.disabled = isBusy() || selectableCount === 0;
     const validTemplate = template.value !== "custom" || customTags.length > 0;
-    xlsxButton.disabled = zipButton.disabled = !ready || isBusy() || selected.length === 0 || !validTemplate;
-    byId("selected-info").textContent = validTemplate
-      ? "已选 " + selected.length + " 份 · 本次可导出 " + eligible.length + " 份"
-      : "请选择至少一个自定义标签";
+    const blocked = !ready || isBusy() || (activated ? selected.length === 0 : selectableCount === 0);
+    xlsxButton.disabled = zipButton.disabled = blocked || !validTemplate;
+    printButton.disabled = blocked;
+    byId("selected-info").textContent = "已选 " + selected.length + " 份 · 本次可导出 " + eligible.length + " 份"
+      + (validTemplate ? "" : " · 导出 Excel 或 ZIP 前请选择自定义标签");
   }
 
   function updateStats() {
@@ -99,6 +115,8 @@
     byId("count-success").textContent = success;
     byId("count-partial").textContent = partial;
     byId("count-failed").textContent = records.length - success - partial;
+    byId("count-duplicates").textContent = records.filter(record => record.isDuplicate).length;
+    byId("count-compliance").textContent = records.filter(record => record.complianceWarnings.length).length;
     byId("sum-total").textContent = "¥" + core.sumAmounts(selected, "totalAmount").toFixed(2);
     byId("partial-hint").hidden = partial === 0;
   }
@@ -108,6 +126,13 @@
     element.textContent = text;
     if (className) element.className = className;
     return element;
+  }
+
+  function appendSpan(parent, text, className) {
+    const span = document.createElement("span");
+    span.className = className;
+    span.textContent = text;
+    parent.append(span);
   }
 
   function editCell(row, record, field, failed) {
@@ -155,18 +180,16 @@
 
       const original = cell(row, record.originalFileName, "name-cell");
       if (record.errorMessage) {
-        const message = document.createElement("span");
-        message.className = record.status === "PARTIAL" ? "row-error muted" : "row-error";
-        message.textContent = record.errorMessage;
-        original.append(message);
+        appendSpan(original, record.errorMessage, record.status === "PARTIAL" ? "row-error muted" : "row-error");
       }
+      if (record.duplicateReason) appendSpan(original, record.duplicateReason, "row-error duplicate");
+      record.complianceWarnings.forEach(warning => appendSpan(original, warning, "row-error"));
 
-      const badge = document.createElement("span");
-      badge.className = "status-badge";
-      if (failed) badge.classList.add("failure");
-      if (record.status === "PARTIAL") badge.classList.add("partial");
-      badge.textContent = core.statusNames[record.status];
-      cell(row, "").append(badge);
+      const status = cell(row, "");
+      const badgeClass = failed ? "status-badge failure" : record.status === "PARTIAL" ? "status-badge partial" : "status-badge";
+      appendSpan(status, core.statusNames[record.status], badgeClass);
+      if (record.isDuplicate) appendSpan(status, "疑似重复", "status-badge duplicate");
+      if (record.complianceWarnings.length) appendSpan(status, "体检异常", "status-badge compliance-warning");
       if (!activated && !failed && !slots.has(record)) {
         const mask = cell(row, "解锁永久版后可查看及导出全部", "mask");
         mask.colSpan = 6;
@@ -190,10 +213,80 @@
   }
 
   function refresh() {
+    const config = complianceConfig();
+    core.markDuplicates(records, historyNumbers).forEach((result, index) => {
+      const record = records[index];
+      record.isDuplicate = result.isDuplicate;
+      record.duplicateReason = result.duplicateReason;
+      record.complianceWarnings = core.checkCompliance(record, config);
+      if (result.newlyDuplicate) record.selected = false;
+    });
     updateNames();
     renderRows();
     updateStats();
     updateControls();
+  }
+
+  function complianceConfig() {
+    return Object.fromEntries(Object.entries(complianceInputs).map(([key, field]) => [key, field.value]));
+  }
+
+  function restoreCompliance() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(complianceKey));
+      for (const [key, field] of Object.entries(complianceInputs)) {
+        if (typeof saved?.[key] === "string") field.value = saved[key];
+      }
+    } catch {
+      // Keep the current values when localStorage is unavailable or its data is invalid.
+    }
+  }
+
+  function saveCompliance() {
+    try {
+      const config = complianceConfig();
+      if (Object.values(config).some(Boolean)) localStorage.setItem(complianceKey, JSON.stringify(config));
+      else localStorage.removeItem(complianceKey);
+    } catch {
+      // The form still provides in-memory settings for this session.
+    }
+    refresh();
+  }
+
+  function showHistory() {
+    const count = historyNumbers.size;
+    const status = byId("history-status");
+    status.hidden = count === 0;
+    status.textContent = count ? "已载入历史号码 " + count + " 条" : "";
+    byId("clear-history").hidden = count === 0;
+  }
+
+  async function importHistory(file) {
+    if (!file || !ready || isBusy()) return;
+    if (!/\.(?:xlsx|xls)$/iu.test(file.name)) {
+      notify("请选择 .xlsx 或 .xls 历史台账。", true);
+      return;
+    }
+    historyLoading = true;
+    setState(state);
+    renderRows();
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+      const sheet = workbook.Sheets[workbook.SheetNames[0]];
+      if (!sheet) throw new Error("文件没有工作表。");
+      const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, blankrows: false });
+      const numbers = core.extractHistoryNumbersFromRows(rows);
+      if (numbers.size === 0) throw new Error("“发票号码”列没有有效的 8 位或 20 位号码。");
+      historyNumbers = numbers;
+      showHistory();
+      notify("已用第一个工作表核查历史发票号码。");
+    } catch (error) {
+      notify("历史台账导入失败。" + error.message, true);
+    } finally {
+      historyLoading = false;
+      setState(state);
+      refresh();
+    }
   }
 
   function updateTemplate() {
@@ -251,6 +344,9 @@
           ...parsed,
           selected: parsed.status === "SUCCESS" || parsed.status === "PARTIAL",
           newFileName: "",
+          isDuplicate: false,
+          duplicateReason: null,
+          complianceWarnings: [],
         });
         progress.value = index + 1;
       }
@@ -315,24 +411,34 @@
   }
 
   async function exportRecords(kind) {
-    if (isBusy() || !ready || (template.value === "custom" && !customTags.length)) return;
+    if (isBusy() || !ready || (kind !== "pdf" && template.value === "custom" && !customTags.length)) return;
     updateNames();
     const exporting = core.exportable(records, activated);
     if (!exporting.length) {
       if (!activated) openLicense("试用版可导出前 3 份可识别发票中已勾选的部分。输入激活码可导出全部已选发票。");
       return;
     }
+    const perPage = Number(printLayout.value);
+    const outputs = {
+      xlsx: { label: "Excel 台账", name: "报销汇总台账.xlsx", make: InvoiceExport.workbook },
+      zip: { label: "ZIP 压缩包", name: "重命名发票.zip", make: InvoiceExport.zip },
+      pdf: {
+        label: "A4 拼版 PDF", name: "报销拼版打印_" + perPage + "合1.pdf",
+        make: records => InvoiceExport.printSheet(records, perPage),
+      },
+    };
+    const output = outputs[kind];
     setState("EXPORTING");
     renderRows();
-    notify("正在本地生成 " + (kind === "xlsx" ? "Excel 台账" : "ZIP 压缩包") + "…");
+    notify("正在本地生成 " + output.label + "…");
     try {
-      const blob = kind === "xlsx" ? await InvoiceExport.workbook(exporting) : await InvoiceExport.zip(exporting);
-      downloadInvoiceFile(blob, kind === "xlsx" ? "报销汇总台账.xlsx" : "重命名发票.zip");
+      const blob = await output.make(exporting);
+      downloadInvoiceFile(blob, output.name);
       notify("已生成 " + exporting.length + " 份发票的下载文件。");
       if (!activated) openLicense("试用版已导出前 3 份可识别发票中已勾选的部分。输入激活码可查看及导出全部。");
     } catch (error) {
       console.error(error);
-      notify("生成文件失败，请检查可用内存后重试。", true);
+      notify(kind === "pdf" ? error.message : "生成文件失败，请检查可用内存后重试。", true);
     } finally {
       setState("READY");
       renderRows();
@@ -343,6 +449,24 @@
     const files = [...input.files];
     input.value = "";
     void importFiles(files);
+  });
+  byId("import-history").addEventListener("click", () => historyInput.click());
+  historyInput.addEventListener("change", () => {
+    const file = historyInput.files[0];
+    historyInput.value = "";
+    void importHistory(file);
+  });
+  byId("clear-history").addEventListener("click", () => {
+    historyNumbers.clear();
+    showHistory();
+    notify();
+    refresh();
+    byId("import-history").focus();
+  });
+  Object.values(complianceInputs).forEach(field => field.addEventListener("input", saveCompliance));
+  byId("clear-compliance").addEventListener("click", () => {
+    Object.values(complianceInputs).forEach(field => { field.value = ""; });
+    saveCompliance();
   });
   window.addEventListener("dragover", event => {
     if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
@@ -384,6 +508,7 @@
 
   xlsxButton.addEventListener("click", () => { void exportRecords("xlsx"); });
   zipButton.addEventListener("click", () => { void exportRecords("zip"); });
+  printButton.addEventListener("click", () => { void exportRecords("pdf"); });
   byId("cancel-edit").addEventListener("click", () => editDialog.close());
   editDialog.addEventListener("close", () => { editing = null; });
   byId("unlock").addEventListener("click", () => openLicense());
@@ -411,6 +536,7 @@
     notify(persisted ? "永久版已激活。" : "本次已解锁。浏览器阻止保存授权，刷新后可能需要重新输入激活码。");
   });
 
+  restoreCompliance();
   updateLicense();
   setState("IDLE");
   if (!ready) notify("本地依赖未加载。请将页面和 libs 目录完整解压到同一文件夹后再打开。", true);

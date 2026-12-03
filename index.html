@@ -9,6 +9,7 @@
   <script defer src="libs/pdf.min.js"></script>
   <script defer src="libs/pdf.worker.min.js"></script>
   <script defer src="libs/pdf-assets.js"></script>
+  <script defer src="libs/pdf-lib.min.js"></script>
   <script defer src="libs/xlsx.full.min.js"></script>
   <script defer src="libs/jszip.min.js"></script>
   <script defer src="invoice-core.js"></script>
@@ -35,7 +36,7 @@
   <main class="workspace" id="workspace" data-state="IDLE">
     <section class="intro" aria-labelledby="page-title">
       <h1 id="page-title">电子发票整理工具</h1>
-      <p>批量提取发票字段，校对后导出 Excel 台账或重命名后的 PDF。</p>
+      <p>批量提取并核查发票，导出 Excel 台账、重命名文件或 A4 拼版 PDF。</p>
     </section>
 
     <section class="import-card" aria-label="导入发票">
@@ -60,7 +61,28 @@
         <div class="stat"><span>识别成功</span><strong id="count-success">0</strong><span>份</span></div>
         <div class="stat"><span>需核对</span><strong id="count-partial">0</strong><span>份</span></div>
         <div class="stat"><span>失败</span><strong id="count-failed">0</strong><span>份</span></div>
+        <div class="stat"><span>疑似重复</span><strong id="count-duplicates">0</strong><span>份</span></div>
+        <div class="stat"><span>体检异常</span><strong id="count-compliance">0</strong><span>份</span></div>
         <div class="stat total"><span>已选价税合计总金额</span><strong id="sum-total">¥0.00</strong><span id="partial-hint" hidden>含待核对项</span></div>
+      </section>
+
+      <section class="audit-card" aria-label="报销核查">
+        <div class="history-tools">
+          <input id="history-input" type="file" accept=".xlsx,.xls" hidden>
+          <button class="button secondary" id="import-history" type="button">导入历史台账查重 (.xlsx)</button>
+          <span id="history-status" role="status" hidden></span>
+          <button class="button secondary" id="clear-history" type="button" hidden>清除历史库</button>
+        </div>
+        <details class="compliance">
+          <summary>报销合规体检设置（可选）</summary>
+          <div class="compliance-fields">
+            <label for="buyer-name-keyword">公司抬头<input id="buyer-name-keyword" type="text" autocomplete="off"></label>
+            <label for="buyer-tax-id">公司税号<input id="buyer-tax-id" type="text" autocomplete="off" spellcheck="false"></label>
+            <label for="start-date">开票日期起<input id="start-date" type="date"></label>
+            <label for="end-date">开票日期止<input id="end-date" type="date"></label>
+            <button class="button secondary" id="clear-compliance" type="button">清空条件</button>
+          </div>
+        </details>
       </section>
 
       <section class="review-card" aria-labelledby="review-title">
@@ -98,6 +120,14 @@
         <div class="export-bar">
           <span id="selected-info"></span>
           <div class="export-actions">
+            <div class="print-actions">
+              <label class="visually-hidden" for="print-layout">A4 拼版布局</label>
+              <select id="print-layout">
+                <option value="2">A4 一页 2 张（推荐）</option>
+                <option value="4">A4 一页 4 张</option>
+              </select>
+              <button class="button secondary" id="export-pdf" type="button">导出 A4 拼版打印 (.pdf)</button>
+            </div>
             <button class="button secondary" id="export-zip" type="button">打包下载重命名后的发票 (.zip)</button>
             <button class="button primary" id="export-xlsx" type="button">导出报销汇总台账 (.xlsx)</button>
           </div>

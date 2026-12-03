@@ -2,7 +2,7 @@
   "use strict";
 
   const fields = [
-    "invoiceType", "invoiceNumber", "issueDate", "sellerName", "buyerName",
+    "invoiceType", "invoiceNumber", "issueDate", "sellerName", "buyerName", "buyerTaxId",
     "itemSummary", "amountExclTax", "taxAmount", "totalAmount",
   ];
   const required = ["invoiceNumber", "issueDate", "sellerName", "totalAmount"];
@@ -34,6 +34,7 @@
   const currencyAmounts = new RegExp("¥(" + moneySource + ")(?![\\d.,])", "gu");
   const unsupportedTitle = /铁路电子客票|航空运输电子客票|网约车行程单|定额发票|机动车销售统一发票|二手车销售统一发票/u;
   const nameLabel = /(?:(?:购货方|购买方|销货方|销售方)(?:信息)?)?名称:/gu;
+  const taxIdLabel = /(?:(购货方|购买方|销货方|销售方)(?:信息)?:?)?(?:统一社会信用代码(?:\/纳税人识别号)?|纳税人识别号):/gu;
   const nameStop = /(?:统一社会信用代码|纳税人识别号|地址[、,]?电话|开户行[及与]?账号|开户银行|(?:购货方|购买方|销货方|销售方)信息|密码区|项目名称|货物或应税)/u;
 
   function clean(text) {
@@ -140,12 +141,46 @@
     return null;
   }
 
-  function partyNames(rows) {
-    const names = { buyerName: null, sellerName: null };
+  function taxLabelX(line, offset) {
+    for (const cell of line.cells ?? []) {
+      const length = compact(cell.text).length;
+      if (offset < length) return cell.x;
+      offset -= length;
+    }
+    return null;
+  }
+
+  function buyerTaxFromLine(line, row, side, sellerFirst, divider) {
+    const matches = [...row.matchAll(taxIdLabel)];
+    for (const [index, match] of matches.entries()) {
+      const explicitSide = match[1];
+      let isBuyer = side === "buyerName";
+      if (explicitSide) {
+        isBuyer = explicitSide === "购买方" || explicitSide === "购货方";
+      } else if (matches.length === 2) {
+        isBuyer = (index === 0) !== sellerFirst;
+      } else if (divider !== null) {
+        const x = taxLabelX(line, match.index);
+        isBuyer = x !== null && (x < divider) !== sellerFirst;
+      }
+      if (!isBuyer) continue;
+      const end = matches[index + 1]?.index ?? row.length;
+      const value = row.slice(match.index + match[0].length, end).toUpperCase();
+      const number = value.match(/^[A-Z0-9]{15,20}(?![A-Z0-9])/u);
+      if (number) return number[0];
+    }
+    return null;
+  }
+
+  function partyInfo(lines, type) {
+    const info = { buyerName: null, sellerName: null, buyerTaxId: null };
     let side = null;
     let sellerFirst = false;
     let combined = false;
-    for (const row of rows) {
+    let beforeItems = true;
+    let divider = null;
+    for (const line of lines) {
+      const row = compact(line.text);
       const sectionOnly = /^(?:(?:购买方|购货方|销售方|销货方)(?:信息)?){1,2}:?$/u.test(row);
       const buyer = row.search(sectionOnly ? /购买方|购货方/u : /(?:购买方|购货方)(?=信息|名称:)/u);
       const seller = row.search(sectionOnly ? /销售方|销货方/u : /(?:销售方|销货方)(?=信息|名称:)/u);
@@ -156,6 +191,19 @@
       } else if (buyer >= 0 || seller >= 0) {
         combined = false;
         side = seller >= 0 ? "sellerName" : "buyerName";
+      }
+      if (/^(?:项目名称|货物或应税|价税合计)/u.test(row)) beforeItems = false;
+      if (beforeItems && info.buyerTaxId === null) {
+        const jointHeader = buyer >= 0 && seller >= 0;
+        const columns = line.cells?.filter(cell => {
+          const text = compact(cell.text);
+          return jointHeader
+            ? /^(?:购买方|购货方|销售方|销货方)(?:信息)?:?$/u.test(text)
+            : text.includes("名称:");
+        });
+        if (columns?.length === 2) divider = (columns[0].x + columns[1].x) / 2;
+        const taxSide = combined || type?.startsWith("数电") ? null : side;
+        info.buyerTaxId = buyerTaxFromLine(line, row, taxSide, sellerFirst, divider);
       }
       const matches = [...row.matchAll(nameLabel)];
       if (matches.length === 0) continue;
@@ -168,10 +216,10 @@
         if (/^(?:销售方|销货方)/u.test(match[0])) field = "sellerName";
         if (!field && matches.length === 2) field = (index === 0) === sellerFirst ? "sellerName" : "buyerName";
         if (!field && combined) return;
-        if (field && names[field] === null) names[field] = shortened;
+        if (field && info[field] === null) info[field] = shortened;
       });
     }
-    return names;
+    return info;
   }
 
   function projectName(lines) {
@@ -229,7 +277,7 @@
     const issueDate = parseDate(labeledValue(rows, "开票日期", /^\d{4}(?:年|[-./])\d{1,2}(?:月|[-./])\d{1,2}日?/u));
     const record = {
       invoiceType: type, invoiceNumber, issueDate,
-      ...partyNames(rows), itemSummary: projectName(lines), ...totals(rows),
+      ...partyInfo(lines, type), itemSummary: projectName(lines), ...totals(rows),
     };
     if (!type && !(invoiceNumber && rows.some(row => row.includes("价税合计")) &&
       (record.buyerName || record.sellerName))) return failed("FAILED_UNKNOWN");
@@ -282,6 +330,64 @@
     return (activated ? records : trialSlots(records)).filter(record => record.selected);
   }
 
+  function markDuplicates(records, historyNumbers = new Set()) {
+    const firstRows = new Map();
+    return records.map((record, index) => {
+      const number = record.invoiceNumber;
+      let duplicateReason = null;
+      if (!record.status.startsWith("FAILED") && number !== null) {
+        const first = firstRows.get(number);
+        if (historyNumbers.has(number)) {
+          duplicateReason = first === undefined
+            ? "历史台账已存在该发票号码"
+            : "历史台账已存在该发票号码（且同批重复）";
+        } else if (first !== undefined) {
+          duplicateReason = "同批重复（与第 " + first + " 行发票号码相同）";
+        }
+        if (first === undefined) firstRows.set(number, index + 1);
+      }
+      const isDuplicate = duplicateReason !== null;
+      return { isDuplicate, duplicateReason, newlyDuplicate: isDuplicate && !record.isDuplicate };
+    });
+  }
+
+  function extractHistoryNumbersFromRows(rows) {
+    const isHeader = value => typeof value === "string" && compact(value) === "发票号码";
+    const header = rows.findIndex(row => row.some(isHeader));
+    if (header < 0) throw new Error("历史台账的第一个工作表未找到“发票号码”列。");
+    const column = rows[header].findIndex(isHeader);
+    const numbers = new Set();
+    for (const row of rows.slice(header + 1)) {
+      const value = row[column];
+      if (typeof value !== "string" && !Number.isSafeInteger(value)) continue;
+      const number = parseInvoiceNumber(String(value));
+      if (number !== null) numbers.add(number);
+    }
+    return numbers;
+  }
+
+  function checkCompliance(record, config) {
+    if (record.status.startsWith("FAILED")) return [];
+    const warnings = [];
+    const keyword = compact(config.buyerNameKeyword).toLowerCase();
+    const taxId = compact(config.buyerTaxId).toUpperCase();
+    const { startDate, endDate } = config;
+    if (keyword && !compact(record.buyerName).toLowerCase().includes(keyword)) {
+      warnings.push("抬头不匹配（当前：" + (record.buyerName ?? "未识别") + "）");
+    }
+    if (taxId && record.buyerTaxId !== taxId) {
+      warnings.push("购买方税号不匹配（当前：" + (record.buyerTaxId ?? "未识别") + "）");
+    }
+    if (startDate || endDate) {
+      if (record.issueDate === null) {
+        warnings.push("开票日期缺失，无法核验有效期");
+      } else if ((startDate && record.issueDate < startDate) || (endDate && record.issueDate > endDate)) {
+        warnings.push("开票日期超出设定范围");
+      }
+    }
+    return warnings;
+  }
+
   function sumAmounts(records, field) {
     return records.reduce((sum, record) => {
       const amount = record[field];
@@ -293,5 +399,6 @@
     labels, presets, messages, statusNames,
     failed, filename, uniqueNames, parseMoney, parseDate, parseInvoiceNumber,
     linesFromTextItems, parseLines, statusOf, trialSlots, exportable, sumAmounts,
+    markDuplicates, extractHistoryNumbersFromRows, checkCompliance,
   };
 })();
