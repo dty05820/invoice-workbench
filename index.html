@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>发票工作台</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="libs/pdf.min.js"></script>
+  <script defer src="libs/pdf.worker.min.js"></script>
+  <script defer src="libs/pdf-assets.js"></script>
+  <script defer src="libs/xlsx.full.min.js"></script>
+  <script defer src="libs/jszip.min.js"></script>
+  <script defer src="invoice-core.js"></script>
+  <script defer src="invoice-pdf.js"></script>
+  <script defer src="invoice-export.js"></script>
+  <script defer src="license.js"></script>
+  <script defer src="download.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-region">
+        <div class="brand"><span class="brand-icon" aria-hidden="true"></span>发票工作台</div>
+        <span class="privacy"><span aria-hidden="true"></span>100% 本地离线解析 · 绝不上传服务器</span>
+      </div>
+      <div class="license-controls">
+        <span class="license-label" id="license-label">免费试用版（导出限前 3 份）</span>
+        <button class="button secondary" id="unlock" type="button">解锁永久版</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace" data-state="IDLE">
+    <section class="intro" aria-labelledby="page-title">
+      <h1 id="page-title">电子发票整理工具</h1>
+      <p>批量提取发票字段，校对后导出 Excel 台账或重命名后的 PDF。</p>
+    </section>
+
+    <section class="import-card" aria-label="导入发票">
+      <label class="dropzone" id="dropzone" for="file-input">
+        <span class="drop-icon" aria-hidden="true">↑</span>
+        <span class="drop-title">将发票 PDF 拖到这里</span>
+        <span class="drop-hint">支持数电票 / 增值税电子发票，暂不支持纯图片扫描件</span>
+        <span class="button primary drop-button">选择 PDF 文件</span>
+        <input class="visually-hidden" type="file" id="file-input" accept=".pdf,application/pdf" multiple disabled>
+      </label>
+      <div class="progress-area" id="progress-area" hidden>
+        <span id="progress-label"></span>
+        <progress id="progress" max="1" value="0" aria-labelledby="progress-label"></progress>
+      </div>
+    </section>
+    <p class="notice" id="feedback" role="status" aria-live="polite" hidden></p>
+    <noscript><p class="notice error">请启用浏览器 JavaScript 后重新打开本页面。</p></noscript>
+
+    <div id="results" hidden>
+      <section class="stats" aria-label="识别统计" aria-live="polite">
+        <div class="stat"><span>共导入</span><strong id="count-total">0</strong><span>份</span></div>
+        <div class="stat"><span>识别成功</span><strong id="count-success">0</strong><span>份</span></div>
+        <div class="stat"><span>需核对</span><strong id="count-partial">0</strong><span>份</span></div>
+        <div class="stat"><span>失败</span><strong id="count-failed">0</strong><span>份</span></div>
+        <div class="stat total"><span>已选价税合计总金额</span><strong id="sum-total">¥0.00</strong><span id="partial-hint" hidden>含待核对项</span></div>
+      </section>
+
+      <section class="review-card" aria-labelledby="review-title">
+        <div class="review-heading">
+          <h2 id="review-title">发票明细</h2>
+          <div class="select-group">
+            <label for="template">重命名模板</label>
+            <select id="template">
+              <option value="0">打工人报销推荐</option>
+              <option value="1">企业财务对账与查重推荐</option>
+              <option value="2">极简金额快速核对</option>
+              <option value="custom">自定义标签拼接</option>
+            </select>
+          </div>
+        </div>
+        <div class="custom" id="custom" hidden>
+          <label>固定前缀（可选）<input id="prefix" type="text" placeholder="例如 张三_"></label>
+          <div class="tags">
+            <span>点击插入标签</span><div class="tag-list" id="available-tags"></div>
+            <span id="chosen-label">已选标签（点击移除）</span>
+            <div class="tag-list" id="chosen-tags"></div>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr>
+              <th scope="col"><input id="select-all" type="checkbox" aria-label="选择或取消全选"></th>
+              <th scope="col">原文件名</th><th scope="col">状态</th><th scope="col">开票日期</th>
+              <th scope="col">销售方</th><th scope="col">项目摘要</th><th scope="col">价税合计</th>
+              <th scope="col">发票号码</th><th scope="col">新文件名预览</th>
+            </tr></thead>
+            <tbody id="records"></tbody>
+          </table>
+        </div>
+        <div class="export-bar">
+          <span id="selected-info"></span>
+          <div class="export-actions">
+            <button class="button secondary" id="export-zip" type="button">打包下载重命名后的发票 (.zip)</button>
+            <button class="button primary" id="export-xlsx" type="button">导出报销汇总台账 (.xlsx)</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="license-dialog" aria-labelledby="license-title">
+    <form id="license-form">
+      <h2 id="license-title">解锁永久版</h2>
+      <p id="license-description">输入激活码，解锁全部发票明细和导出。</p>
+      <label for="license-code">激活码</label>
+      <input id="license-code" placeholder="INVPRO-XXXX-XXXX" autocomplete="off" spellcheck="false" required>
+      <p class="form-error" id="license-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button secondary" id="cancel-license" type="button">关闭</button>
+        <button class="button primary" type="submit">激活</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="edit-dialog" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <h2 id="edit-title">校对发票</h2>
+      <label for="edit-value" id="edit-label"></label>
+      <input id="edit-value" autocomplete="off">
+      <p class="form-error" id="edit-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button secondary" id="cancel-edit" type="button">取消</button>
+        <button class="button primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
